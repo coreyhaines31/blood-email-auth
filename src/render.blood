@@ -1,0 +1,55 @@
+/// Turns a [[Report]] into the human-readable report or JSON.
+namespace email_auth
+
+/// `r` as indented JSON, ending in a newline.
+pub fn render_json(r: Report) -> str {
+    let compact: str = std.json.encode(r)
+    let pretty: str = std.json.format_pretty(compact) ?? compact
+    "$pretty\n"
+}
+
+/// `r` as a plain-text report for a terminal.
+pub fn render_text(r: Report) -> str {
+    let out: str = "Email authentication for ${r.domain}\n"
+    if !r.resolver.is_empty() { out.push("Resolver: ${r.resolver}\n") }
+    push_check(mut out, "SPF", r.spf)
+    push_check(mut out, "DMARC", r.dmarc)
+    if r.dkim.is_empty() {
+        out.push("\nDKIM    not checked: pass --selector NAME (the s= value in a DKIM-Signature header)\n")
+    }
+    for c in r.dkim { push_check(mut out, "DKIM", c) }
+    out.push("\n${summary(r)}\n")
+    out
+}
+
+priv fn push_check(mut out: str, kind: str, c: Check) {
+    let label: str = kind.clone()
+    while label.len() < 8 { label.push(" ") }
+    let sel: str = if c.selector.is_empty() { "" } else { " (selector ${c.selector})" }
+    out.push("\n${label}${c.name}${sel}\n")
+    let status: str = match c.status {
+        "found" => if c.records.len() == 1 { "found" } else { "found ${c.records.len()} records" },
+        "error" => "lookup failed",
+        _ => "missing",
+    }
+    let policy: str = if c.policy.is_empty() { "" } else { ", policy ${c.policy}" }
+    out.push("  status   ${status}${policy}\n")
+    for rec in c.records { out.push("  record   ${rec}\n") }
+    if c.findings.is_empty() { out.push("  ok       no problems found\n") }
+    for f in c.findings {
+        let tag: str = std.text.ascii_upper_str(f.severity)
+        while tag.len() < 8 { tag.push(" ") }
+        out.push("  ${tag} ${f.code}: ${f.message}\n")
+    }
+}
+
+priv fn summary(r: Report) -> str {
+    let parts: Vec<str> = [plural(r.problems, "problem"), plural(r.warnings, "warning")]
+    if r.errors > 0 { parts.push(plural(r.errors, "failed lookup")) }
+    let verdict: str = if r.errors > 0 { "INCOMPLETE" } else if r.ok { "PASS" } else { "FAIL" }
+    "Result: ${verdict} (${std.text.join(parts, ", ")})"
+}
+
+priv fn plural(n: u64, word: str) -> str {
+    if n == 1 { "1 $word" } else { "$n ${word}s" }
+}

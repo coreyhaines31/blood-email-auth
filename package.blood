@@ -1,0 +1,10 @@
+/// `blood-email-auth`: checks a domain's SPF, DMARC and DKIM DNS records.
+Package {
+    name: "email_auth"
+    version: "0.1.0"
+    src: "src"
+    entry: "email_auth.main"
+    toolchain: "0.0.24"
+    caps: [.Fs, .Net, .Env, .Stdio, .Random, .Clock, .Scheduler]
+    test_caps: [.Fs, .Net, .Env, .Stdio, .Random, .Clock, .Scheduler]
+}

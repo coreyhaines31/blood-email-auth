@@ -1,0 +1,209 @@
+/// Rule tests: the checker runs against in-memory zones through `Txt.Fixture`, so no test here
+/// touches the network.
+namespace email_auth
+
+const GOOD_SPF: str = "v=spf1 include:_spf.mail.example -all"
+const GOOD_DMARC: str = "v=DMARC1; p=reject; rua=mailto:dmarc@ex.com"
+const GOOD_KEY: str = "v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx7ZBp9Kq1sKfR3vJm6k0yTgQbW5uHn0J4oE2XcLr8aF1dVwP3tZs6Y9iHqUeMlN7bK0gRjS2cOvXa5yTfWpQ1nLhE8rDzG4mB6sVkJ3uCwN9oPiYtA7lHx2eQ0fRgSbKzUjM5aV1Lq8nWcTdF3yXo6Ip4hE7vB9rGs2NkZuP0mJtQaLwY1eC5DxO8iHfS3bRlVg6nKo4zTpW7jMcA2qUyE9dXv0sNhB5rIuG1tFeK8wLmQ3aZoP6cJyR4gD7nVxH2bSiO9kT0lUe5MfA1pWjN3qYtC8hBsLrE6vKdG4xZoIwAQIDAQAB"
+
+/// A zone where every check passes, for tests to break one thing at a time.
+fn good_zone() -> Zone {
+    Zone.new()
+        .with("ex.com", GOOD_SPF)
+        .with("ex.com", "google-site-verification=abc")
+        .with("_dmarc.ex.com", GOOD_DMARC)
+        .with("s1._domainkey.ex.com", GOOD_KEY)
+}
+
+fn run(move zone: Zone, domain: str, selectors: Vec<str>) -> Report {
+    provide { Txt.Fixture(move zone) } { check_domain(domain, selectors, false) }
+}
+
+/// The codes of `c`'s findings with `severity`, in order.
+fn codes(c: Check, severity: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in c.findings {
+        if f.severity == severity { out.push(f.code.clone()) }
+    }
+    out
+}
+
+test "a domain with good SPF, DMARC and DKIM passes" {
+    let r: Report = run(good_zone(), "ex.com", ["s1"])
+    assert r.ok && r.problems == 0 && r.warnings == 0 && r.errors == 0
+    assert exit_code(r, true) == 0u8
+    assert r.spf.status == "found" && r.spf.records == [GOOD_SPF]
+    assert r.dmarc.status == "found" && r.dmarc.policy == "reject"
+    assert r.dkim.len() == 1 && r.dkim[0].status == "found" && r.dkim[0].selector == "s1"
+}
+
+test "missing SPF is a problem, and other TXT records don't count as SPF" {
+    let zone = Zone.new()
+        .with("ex.com", "google-site-verification=abc")
+        .with("ex.com", "v=spf10 not really")
+        .with("_dmarc.ex.com", GOOD_DMARC)
+    let r: Report = run(zone, "ex.com", [])
+    assert r.spf.status == "missing" && r.spf.records.is_empty()
+    assert codes(r.spf, PROBLEM) == ["spf_missing"]
+    assert !r.ok && exit_code(r, false) == 1u8
+}
+
+test "a domain that does not exist says so" {
+    let r: Report = run(Zone.new(), "nowhere.example", [])
+    assert r.spf.findings[0].message.contains("does not exist")
+    assert codes(r.dmarc, PROBLEM) == ["dmarc_missing"]
+}
+
+test "two SPF records are a problem" {
+    let zone = good_zone().with("ex.com", "v=spf1 include:other.example ~all")
+    let r: Report = run(zone, "ex.com", [])
+    assert r.spf.records.len() == 2
+    assert codes(r.spf, PROBLEM) == ["spf_multiple"]
+    assert r.problems == 1
+}
+
+test "SPF ending in +all or a bare all is a problem" {
+    for rec in ["v=spf1 mx +all", "v=spf1 mx all", "V=SPF1 MX +ALL"] {
+        let zone = good_zone().with_empty("ex.com").with("ex.com", rec)
+        let r: Report = run(zone, "ex.com", [])
+        assert codes(r.spf, PROBLEM) == ["spf_pass_all"]
+    }
+}
+
+test "SPF ending in -all or ~all passes" {
+    for rec in ["v=spf1 mx -all", "v=spf1 ip4:192.0.2.0/24 ~all", "v=spf1 redirect=_spf.ex.com"] {
+        let zone = good_zone().with_empty("ex.com").with("ex.com", rec)
+        let r: Report = run(zone, "ex.com", [])
+        assert r.spf.findings.is_empty()
+    }
+}
+
+test "?all, no all and ptr are warnings, and warnings fail only with strict" {
+    let neutral: Report = run(good_zone().with_empty("ex.com").with("ex.com", "v=spf1 mx ?all"), "ex.com", [])
+    assert codes(neutral.spf, WARNING) == ["spf_neutral_all"] && neutral.ok
+    let open: Report = run(good_zone().with_empty("ex.com").with("ex.com", "v=spf1 ptr mx"), "ex.com", [])
+    assert codes(open.spf, WARNING) == ["spf_ptr", "spf_no_all"]
+    assert exit_code(open, false) == 0u8 && exit_code(open, true) == 1u8
+}
+
+test "the first all decides, even when a later term says otherwise" {
+    let r: Report = run(good_zone().with_empty("ex.com").with("ex.com", "v=spf1 -all +all"), "ex.com", [])
+    assert r.spf.findings.is_empty()
+}
+
+test "more than 10 lookup terms in SPF is a warning" {
+    let rec: str = "v=spf1"
+    for i in 0..11 { rec.push(" include:s$i.example") }
+    rec.push(" -all")
+    let r: Report = run(good_zone().with_empty("ex.com").with("ex.com", rec), "ex.com", [])
+    assert codes(r.spf, WARNING) == ["spf_too_many_lookups"]
+    let ten: str = "v=spf1 a mx"
+    for i in 0..8 { ten.push(" include:s$i.example") }
+    ten.push(" ip4:192.0.2.1 -all")
+    let ok: Report = run(good_zone().with_empty("ex.com").with("ex.com", ten), "ex.com", [])
+    assert ok.spf.findings.is_empty()
+}
+
+test "missing DMARC is a problem" {
+    let zone = Zone.new().with("ex.com", GOOD_SPF).with("_dmarc.ex.com", "some other text")
+    let r: Report = run(zone, "ex.com", [])
+    assert r.dmarc.status == "missing" && r.dmarc.name == "_dmarc.ex.com"
+    assert codes(r.dmarc, PROBLEM) == ["dmarc_missing"]
+}
+
+test "DMARC p=none is a problem" {
+    let zone = good_zone().with_empty("_dmarc.ex.com").with("_dmarc.ex.com", "v=DMARC1; p=none; rua=mailto:d@ex.com")
+    let r: Report = run(zone, "ex.com", [])
+    assert r.dmarc.policy == "none"
+    assert codes(r.dmarc, PROBLEM) == ["dmarc_policy_none"]
+    assert exit_code(r, false) == 1u8
+}
+
+test "two DMARC records, a missing p= and an unknown policy are problems" {
+    let two: Report = run(good_zone().with("_dmarc.ex.com", "v=DMARC1; p=none"), "ex.com", [])
+    assert codes(two.dmarc, PROBLEM) == ["dmarc_multiple"]
+    for rec in ["v=DMARC1; rua=mailto:d@ex.com", "v=DMARC1; p=block"] {
+        let r: Report = run(good_zone().with_empty("_dmarc.ex.com").with("_dmarc.ex.com", rec), "ex.com", [])
+        assert codes(r.dmarc, PROBLEM) == ["dmarc_invalid"]
+    }
+}
+
+test "DMARC pct below 100, no rua and sp=none are warnings" {
+    let zone = good_zone().with_empty("_dmarc.ex.com").with("_dmarc.ex.com", "v=DMARC1;p=quarantine;sp=none;pct=25")
+    let r: Report = run(zone, "ex.com", [])
+    assert r.dmarc.policy == "quarantine"
+    assert codes(r.dmarc, PROBLEM).is_empty()
+    assert codes(r.dmarc, WARNING) == ["dmarc_subdomain_none", "dmarc_partial_pct", "dmarc_no_rua"]
+}
+
+test "a subdomain without DMARC inherits its parent's, using sp= when set" {
+    let zone = good_zone()
+        .with("mail.ex.com", GOOD_SPF)
+        .with_empty("_dmarc.ex.com")
+        .with("_dmarc.ex.com", "v=DMARC1; p=reject; sp=none; rua=mailto:d@ex.com")
+    let r: Report = run(zone, "mail.ex.com", [])
+    assert r.dmarc.name == "_dmarc.ex.com" && r.dmarc.policy == "none"
+    assert codes(r.dmarc, INFO) == ["dmarc_inherited"]
+    assert codes(r.dmarc, PROBLEM) == ["dmarc_policy_none"]
+    let strict = good_zone().with("a.b.ex.com", GOOD_SPF)
+    let deep: Report = run(strict, "a.b.ex.com", [])
+    assert deep.dmarc.name == "_dmarc.ex.com" && deep.dmarc.policy == "reject" && deep.ok
+}
+
+test "the DMARC climb stops above the top-level domain" {
+    // A record at _dmarc.com must never be used for ex.com.
+    let zone = Zone.new().with("ex.com", GOOD_SPF).with("_dmarc.com", GOOD_DMARC)
+    let r: Report = run(zone, "ex.com", [])
+    assert codes(r.dmarc, PROBLEM) == ["dmarc_missing"]
+}
+
+test "missing DKIM for a selector is a problem, checked per selector" {
+    let r: Report = run(good_zone(), "ex.com", ["s1", "s2"])
+    assert r.dkim.len() == 2
+    assert r.dkim[0].findings.is_empty()
+    assert r.dkim[1].name == "s2._domainkey.ex.com" && r.dkim[1].status == "missing"
+    assert codes(r.dkim[1], PROBLEM) == ["dkim_missing"]
+    assert r.problems == 1
+}
+
+test "a TXT record without a key at the selector is not DKIM" {
+    let r: Report = run(good_zone().with("s3._domainkey.ex.com", "hello"), "ex.com", ["s3"])
+    assert codes(r.dkim[0], PROBLEM) == ["dkim_missing"]
+    assert r.dkim[0].findings[0].message.contains("none of them a DKIM key")
+}
+
+test "no selectors means DKIM isn't checked and doesn't fail" {
+    let r: Report = run(good_zone(), "ex.com", [])
+    assert r.dkim.is_empty() && r.ok
+}
+
+test "revoked, invalid, weak and testing DKIM keys" {
+    let zone = good_zone()
+        .with("gone._domainkey.ex.com", "v=DKIM1; k=rsa; p=")
+        .with("v2._domainkey.ex.com", "v=DKIM2; p=AAAA")
+        .with("weak._domainkey.ex.com", "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC")
+        .with("ed._domainkey.ex.com", "v=DKIM1; k=ed25519; t=y; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+    let r: Report = run(zone, "ex.com", ["gone", "v2", "weak", "ed"])
+    assert codes(r.dkim[0], PROBLEM) == ["dkim_revoked"]
+    assert codes(r.dkim[1], PROBLEM) == ["dkim_invalid"]
+    assert codes(r.dkim[2], WARNING) == ["dkim_weak_key"] && codes(r.dkim[2], PROBLEM).is_empty()
+    // A short Ed25519 key is normal, so only t=y is flagged.
+    assert codes(r.dkim[3], WARNING) == ["dkim_testing"]
+    assert r.problems == 2 && r.warnings == 2
+}
+
+test "a failed lookup is an error, not a missing record, and exits 2" {
+    let zone = good_zone().with_failure("_dmarc.ex.com", "the resolver answered SERVFAIL")
+    let r: Report = run(zone, "ex.com", ["s1"])
+    assert r.dmarc.status == "error"
+    assert codes(r.dmarc, ERROR) == ["lookup_failed"] && codes(r.dmarc, PROBLEM).is_empty()
+    assert r.errors == 1 && !r.ok && exit_code(r, false) == 2u8
+}
+
+test "tags parse with spaces, any case and the first value winning" {
+    let tags: Map<str, str> = parse_tags(" V = DMARC1 ;P=reject; p=none; ; rua=mailto:a@b.c;")
+    assert tags.lookup("v") == .Some("DMARC1")
+    assert tags.lookup("p") == .Some("reject")
+    assert tags.lookup("rua") == .Some("mailto:a@b.c")
+    assert tags.len() == 3
+}

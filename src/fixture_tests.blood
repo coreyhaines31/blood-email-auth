@@ -1,0 +1,48 @@
+/// Fixture DNS for tests: `Txt.Fixture` answers TXT lookups from an in-memory [[Zone]], so the
+/// checks run without a network.
+namespace email_auth
+
+/// Fixture DNS data for [[Txt.Fixture]]: TXT records by name, and names whose lookup fails.
+/// Names missing from both are NXDOMAIN.
+pub struct Zone {
+    pub records: Map<str, Vec<str>>,
+    pub failures: Map<str, str>,
+}
+
+/// An empty zone: every name is NXDOMAIN.
+pub fn Zone.new() -> Zone {
+    Zone { records: Map.new(), failures: Map.new() }
+}
+
+/// `z` with `txt` added to the records at `name`.
+pub fn Zone.with(move z: Zone, name: str, txt: str) -> Zone {
+    let list: Vec<str> = z.records.lookup(name) ?? []
+    list.push(txt.clone())
+    z.records.insert(name.clone(), move list)
+    move z
+}
+
+/// `z` with `name` existing but holding no TXT records (NOERROR, no data).
+pub fn Zone.with_empty(move z: Zone, name: str) -> Zone {
+    z.records.insert(name.clone(), [])
+    move z
+}
+
+/// `z` with every lookup of `name` failing for `reason`.
+pub fn Zone.with_failure(move z: Zone, name: str, reason: str) -> Zone {
+    z.failures.insert(name.clone(), reason.clone())
+    move z
+}
+
+/// Answers from `zone` without touching the network.
+pub layer Txt.Fixture(move zone: Zone): Txt {
+    fn lookup(name: str) -> TxtAnswer fails { LookupError } {
+        if zone.failures.lookup(name) is .Some(reason) {
+            fail LookupError { name: name.clone(), reason }
+        }
+        match zone.records.lookup(name) {
+            .Some(records) => TxtAnswer { records, nxdomain: false },
+            .None => TxtAnswer { records: [], nxdomain: true },
+        }
+    }
+}

@@ -1,0 +1,131 @@
+/// Where TXT answers come from. The checker only `needs { email_auth.Txt }`: the program provides
+/// [[Txt.Wire]], which asks a DNS resolver over UDP (and TCP when the answer is truncated), and
+/// tests provide `Txt.Fixture` (in `fixture_tests.blood`), which answers from an in-memory zone.
+namespace email_auth
+
+/// A lookup that could not be answered: a timeout, a socket error, SERVFAIL, REFUSED or a
+/// malformed response. A name with no records is not a failure; it is an empty [[TxtAnswer]].
+@derive(Show)
+pub struct LookupError { name: str, reason: str }
+
+/// The TXT records at one name.
+pub struct TxtAnswer {
+    pub records: Vec<str>,
+    /// The name does not exist at all (NXDOMAIN), as opposed to existing without TXT records.
+    pub nxdomain: bool,
+}
+
+/// Looks up the TXT records at a DNS name.
+pub service Txt {
+    fn lookup(name: str) -> TxtAnswer fails { LookupError };
+}
+
+/// Asks the DNS resolver at `server`, waiting up to `timeout_ms` for each of two UDP tries,
+/// then retrying over TCP when the UDP answer comes back truncated.
+pub layer Txt.Wire(server: std.sys.SocketAddr, timeout_ms: u64): Txt needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    fn lookup(name: str) -> TxtAnswer fails { LookupError } {
+        wire_lookup(server, timeout_ms, name)?
+    }
+}
+
+/// One TXT lookup against `server`: UDP first, TCP if the UDP answer is truncated.
+pub fn wire_lookup(server: std.sys.SocketAddr, timeout_ms: u64, name: str) -> TxtAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { LookupError } {
+    let id: u64 = query_id(name)?
+    let query: Vec<u8> = email_auth.dns.encode_query(id, name)
+    let answer: email_auth.dns.Answer = try {
+        let udp: email_auth.dns.Answer = udp_exchange(server, timeout_ms, id, query)?
+        if udp.truncated { tcp_exchange(server, timeout_ms, id, query)? } else { udp }
+    } catch {
+        std.sys.IoError { kind, .. } => fail LookupError { name: name.clone(), reason: io_reason(kind) },
+        email_auth.dns.BadMessage { reason } => fail LookupError { name: name.clone(), reason },
+    }
+    match answer.rcode {
+        0 | 3 => TxtAnswer { records: answer.records, nxdomain: answer.nxdomain },
+        2 => fail LookupError { name: name.clone(), reason: "the resolver answered SERVFAIL" },
+        5 => fail LookupError { name: name.clone(), reason: "the resolver refused the query" },
+        n => fail LookupError { name: name.clone(), reason: "the resolver answered with response code $n" },
+    }
+}
+
+/// A random 16-bit message ID, so a spoofed answer has to guess it.
+priv fn query_id(name: str) -> u64 needs { std.sys.Random } fails { LookupError } {
+    let b: Vec<u8> = std.sys.Random.bytes(2) catch {
+        _ => fail LookupError { name: name.clone(), reason: "no random source for the query ID" },
+    }
+    (b[0].to_u64() << 8) | b[1].to_u64()
+}
+
+/// Sends `query` over UDP up to twice and returns the first answer to it. Datagrams that don't
+/// parse as an answer to `id` are ignored, as a resolver might send a late or stray reply.
+pub fn udp_exchange(server: std.sys.SocketAddr, timeout_ms: u64, id: u64, query: [u8]) -> email_auth.dns.Answer needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, email_auth.dns.BadMessage } {
+    let fd: std.os.Fd = std.sys.Net.socket(server.family(), .Datagram)?
+    defer std.sys.Net.close_quiet(move fd)
+    for _ in 0..2 {
+        let _ = std.sys.Net.send_to(fd, server, query)?
+        while wait_readable(fd, timeout_ms)? {
+            let rx = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(fd, mut rx, 65535)?
+            if (try email_auth.dns.decode_answer(id, rx.view_of())) is .Ok(answer) { return answer }
+        }
+    }
+    fail email_auth.dns.BadMessage { reason: "no answer from the resolver within ${timeout_ms} ms (tried twice)" }
+}
+
+/// Sends `query` over TCP with its two-byte length prefix and reads one length-prefixed answer.
+pub fn tcp_exchange(server: std.sys.SocketAddr, timeout_ms: u64, id: u64, query: [u8]) -> email_auth.dns.Answer needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, email_auth.dns.BadMessage } {
+    let limit = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() }
+    let fd: std.os.Fd = std.sys.Net.connect(server, .Some(limit))?
+    defer std.sys.Net.close_quiet(move fd)
+    let framed = std.bytes.Bytes.with_capacity(query.len() + 2)
+    framed.push_u16_be(query.len().to_u16())
+    framed.push_bytes(query)
+    std.sys.Net.send(fd, framed.view_of())?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if rx.len() >= 2 {
+            let want: u64 = email_auth.dns.u16_at(rx.view_of(), 0)? + 2
+            if rx.len() >= want {
+                return email_auth.dns.decode_answer(id, rx.view_of()[2..want])?
+            }
+        }
+        if !wait_readable(fd, timeout_ms)? {
+            fail email_auth.dns.BadMessage { reason: "no TCP answer from the resolver within ${timeout_ms} ms" }
+        }
+        if std.sys.Net.recv_upto(fd, mut rx, 65537)? == 0 {
+            fail email_auth.dns.BadMessage { reason: "the resolver closed the TCP connection before answering" }
+        }
+    }
+}
+
+/// Waits up to `ms` milliseconds for `fd` to have data, returning whether it does.
+priv fn wait_readable(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p: std.sys.Poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.wait(mut p, mut events, .Some(ms * 1_000_000))? > 0
+}
+
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    "a network error talking to the resolver (${kind})"
+}
+
+/// The resolver address for `--resolver`: `IP`, `IP:PORT` or `[IPv6]:PORT`, port 53 by default.
+pub fn parse_server(text: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    let t: str = text.trim()
+    if (try std.sys.IpAddr.parse(t)) is .Ok(ip) { return std.sys.SocketAddr.from_ip(ip, 53) }
+    std.sys.SocketAddr.parse(t)?
+}
+
+/// The first `nameserver` address in resolv.conf text, as the system resolver would use it.
+pub fn first_nameserver(conf: str) -> Option<std.sys.SocketAddr> {
+    for line in conf.lines() {
+        let words: Vec<str> = std.text.split_whitespace(line)
+        if words.len() >= 2 && words[0] == "nameserver" {
+            // Drop an IPv6 zone such as `%eth0`, which SocketAddr can't read.
+            let addr: str = words[1].split("%")[0].clone()
+            if (try std.sys.IpAddr.parse(addr)) is .Ok(ip) { return .Some(std.sys.SocketAddr.from_ip(ip, 53)) }
+        }
+    }
+    .None
+}
