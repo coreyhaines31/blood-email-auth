@@ -1,0 +1,117 @@
+/// Wire-format tests over hand-built packets, written out byte by byte from RFC 1035.
+namespace email_auth.dns
+
+/// `text` as bytes, ignoring spaces, so packets can be written in readable groups.
+pub fn hex(parts: Vec<str>) -> Vec<u8> {
+    std.enc.hex_decode_vec(std.text.replace(std.text.join(parts, ""), " ", "")) ?? []
+}
+
+/// A response to query 0xBEEF for `s1._domainkey.ex.com` TXT, as a recursive resolver sends it:
+/// a CNAME to `key.ex.com` (compressed against the question), then the TXT record at that
+/// target (compressed against the CNAME's data), split into two character-strings.
+pub fn cname_then_txt() -> Vec<u8> {
+    hex([
+        "BEEF 8180 0001 0002 0000 0000",
+        // Question at offset 12: 2"s1" 10"_domainkey" 2"ex" 3"com" 0, TXT, IN.
+        "02 7331 0A 5F646F6D61696E6B6579 02 6578 03 636F6D 00 0010 0001",
+        // CNAME at offset 38: owner -> 12; data at offset 50 is 3"key" then -> 26 ("ex.com").
+        "C00C 0005 0001 0000012C 0006 03 6B6579 C01A",
+        // TXT: owner -> 50 ("key.ex.com"), TTL 60, 16 bytes: 11"v=DKIM1; p=" 3"ABC".
+        "C032 0010 0001 0000003C 0010 0B 763D444B494D313B20703D 03 414243",
+    ])
+}
+
+test "a query is a recursive TXT question with an EDNS(0) OPT record" {
+    let q: Vec<u8> = encode_query(0x1234, "_dmarc.ex.com")
+    let want: Vec<u8> = hex(["1234 0100 0001 0000 0000 0001",
+        " 06 5F646D617263 02 6578 03 636F6D 00 0010 0001",
+        " 00 0029 04D0 00000000 0000"])
+    assert q == want
+}
+
+test "TXT answers behind a compressed CNAME are found and their strings joined" {
+    let a: Answer = decode_answer(0xBEEF, cname_then_txt())?
+    assert a.rcode == 0 && !a.nxdomain && !a.truncated
+    assert a.records.len() == 1
+    assert a.records[0] == "v=DKIM1; p=ABC"
+}
+
+test "each TXT record stays separate" {
+    let a: Answer = decode_answer(7, hex(["0007 8180 0001 0002 0000 0000",
+        " 02 6578 03 636F6D 00 0010 0001",
+        " C00C 0010 0001 00000E10 0004 03 613D31",
+        " C00C 0010 0001 00000E10 0007 06 763D73706631"]))?
+    assert a.records.len() == 2
+    assert a.records[0] == "a=1" && a.records[1] == "v=spf1"
+}
+
+test "NXDOMAIN and NODATA both mean no records, and only NXDOMAIN says the name is absent" {
+    let nx: Answer = decode_answer(9, hex(["0009 8183 0001 0000 0000 0000 02 6578 03 636F6D 00 0010 0001"]))?
+    assert nx.records.is_empty() && nx.nxdomain && nx.rcode == 3
+    let nodata: Answer = decode_answer(9, hex(["0009 8180 0001 0000 0000 0000 02 6578 03 636F6D 00 0010 0001"]))?
+    assert nodata.records.is_empty() && !nodata.nxdomain && nodata.rcode == 0
+}
+
+test "SERVFAIL is reported through rcode" {
+    let a: Answer = decode_answer(9, hex(["0009 8182 0001 0000 0000 0000 02 6578 03 636F6D 00 0010 0001"]))?
+    assert a.rcode == 2
+}
+
+test "a truncated answer is flagged without reading its records" {
+    // TC set and an answer count the body doesn't hold: a TC answer must not be parsed.
+    let a: Answer = decode_answer(9, hex(["0009 8380 0001 0005 0000 0000 02 6578 03 636F6D 00 0010 0001"]))?
+    assert a.truncated && a.records.is_empty()
+}
+
+test "records of other types and classes are skipped" {
+    // An A record (type 1), then a TXT in class CH (3), then the IN TXT.
+    let a: Answer = decode_answer(1, hex(["0001 8180 0001 0003 0000 0000 02 6578 00 0010 0001",
+        " C00C 0001 0001 0000003C 0004 7F000001",
+        " C00C 0010 0003 0000003C 0002 01 78",
+        " C00C 0010 0001 0000003C 0002 01 79"]))?
+    assert a.records.len() == 1 && a.records[0] == "y"
+}
+
+test "bytes outside printable ASCII are shown as \\DDD" {
+    let a: Answer = decode_answer(1, hex(["0001 8180 0001 0001 0000 0000 02 6578 00 0010 0001",
+        " C00C 0010 0001 0000003C 0005 04 41 00 5C FF"]))?
+    assert a.records[0] == "A\\000\\092\\255"
+}
+
+test "a response to another query or a query itself is refused" {
+    let wrong_id: bool = (try decode_answer(0xBEEE, cname_then_txt())) is .Err(_)
+    assert wrong_id
+    let query: bool = (try decode_answer(0x1234, encode_query(0x1234, "ex.com"))) is .Err(_)
+    assert query
+}
+
+test "malformed packets fail instead of trapping" {
+    let cases: Vec<str> = [
+        "BEEF 81",
+        // The question name runs off the end.
+        "BEEF 8180 0001 0000 0000 0000 05 6578",
+        // RDLENGTH claims 32 bytes but 2 follow.
+        "BEEF 8180 0000 0001 0000 0000 00 0010 0001 0000003C 0020 01 78",
+        // A character-string longer than its RDATA.
+        "BEEF 8180 0000 0001 0000 0000 00 0010 0001 0000003C 0002 05 78",
+        // A label type (0x40) that RFC 1035 doesn't define.
+        "BEEF 8180 0001 0000 0000 0000 41 00 0010 0001",
+        // An answer count with no answers.
+        "BEEF 8180 0000 0001 0000 0000",
+    ]
+    for c in cases {
+        let refused: bool = (try decode_answer(0xBEEF, hex([c.clone()]))) is .Err(_)
+        assert refused
+    }
+}
+
+test "names are lowercased, lose a trailing dot and must be valid DNS names" {
+    assert normalize_name("  Example.COM. ")? == "example.com"
+    assert normalize_name("_dmarc.mail-1.ex.com")? == "_dmarc.mail-1.ex.com"
+    let long_label: str = ""
+    for _ in 0..64 { long_label.push("a") }
+    for bad in ["", ".", "a..b", "ex ample.com", "ex/ample.com", "${long_label}.com"] {
+        let refused: bool = (try normalize_name(bad)) is .Err(_)
+        assert refused
+    }
+}

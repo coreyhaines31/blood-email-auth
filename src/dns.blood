@@ -1,0 +1,154 @@
+/// DNS wire format (RFC 1035) for TXT lookups: builds one query and reads the TXT answers out of
+/// a response. Pure functions over bytes, so tests feed it captured or hand-built packets.
+namespace email_auth.dns
+
+/// The TXT record type.
+pub const TYPE_TXT: u64 = 16
+/// The CNAME record type, which resolvers put ahead of the TXT answers they followed it to.
+pub const TYPE_CNAME: u64 = 5
+/// The EDNS(0) OPT pseudo-record type.
+pub const TYPE_OPT: u64 = 41
+/// The UDP payload size this client advertises through EDNS(0): the size DNS Flag Day 2020
+/// recommends, small enough to avoid IP fragmentation.
+pub const EDNS_UDP_SIZE: u64 = 1232
+
+/// Why a name or a response was refused.
+@derive(Show)
+pub struct BadMessage { reason: str }
+
+/// What a response said about one TXT question.
+pub struct Answer {
+    /// The TXT records, one string per record, with each record's character-strings joined.
+    pub records: Vec<str>,
+    /// The name does not exist (NXDOMAIN).
+    pub nxdomain: bool,
+    /// The server cut the answer short (TC bit); ask again over TCP.
+    pub truncated: bool,
+    /// The response code: 0 NOERROR, 2 SERVFAIL, 3 NXDOMAIN, 5 REFUSED, and so on.
+    pub rcode: u64,
+}
+
+/// `name` lowercased, without surrounding space or a trailing dot, after checking that it is a
+/// DNS name this client can send: 1 to 253 bytes, labels of 1 to 63 letters, digits, `-` or `_`.
+pub fn normalize_name(name: str) -> str fails { BadMessage } {
+    let n: str = std.text.ascii_lower_str(name.trim())
+    if n.ends_with(".") { n = n[0..n.len() - 1].clone() }
+    if n.is_empty() { fail BadMessage { reason: "the name is empty" } }
+    if n.len() > 253 { fail BadMessage { reason: "'$n' is longer than 253 bytes" } }
+    for label in n.split(".") {
+        if label.is_empty() { fail BadMessage { reason: "'$n' has an empty label" } }
+        if label.len() > 63 { fail BadMessage { reason: "'$n' has a label longer than 63 bytes" } }
+        for i in 0..label.len() {
+            let b: u8 = label.byte(i)
+            let ok: bool = std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+            if !ok { fail BadMessage { reason: "'$n' has a character DNS names can't hold" } }
+        }
+    }
+    n
+}
+
+/// A recursive TXT query for `name` (already normalized) with message ID `id`, advertising
+/// EDNS(0) so answers up to [[EDNS_UDP_SIZE]] bytes fit in one UDP datagram.
+pub fn encode_query(id: u64, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 29)
+    out.push_u16_be(id.to_u16())
+    // Flags: a standard query with Recursion Desired.
+    out.push_u16_be(0x0100u16)
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(1u16)
+    for label in name.split(".") {
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0u8)
+    out.push_u16_be(TYPE_TXT.to_u16())
+    out.push_u16_be(1u16)
+    // OPT: root owner, the UDP size in CLASS, extended RCODE and flags zero, no options.
+    out.push_byte(0u8)
+    out.push_u16_be(TYPE_OPT.to_u16())
+    out.push_u16_be(EDNS_UDP_SIZE.to_u16())
+    out.push_u32_be(0u32)
+    out.push_u16_be(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reads the response to query `id`. Fails when `msg` is not a well-formed response to it.
+pub fn decode_answer(id: u64, msg: [u8]) -> Answer fails { BadMessage } {
+    if msg.len() < 12 { fail BadMessage { reason: "the response is shorter than a DNS header" } }
+    if u16_at(msg, 0)? != id { fail BadMessage { reason: "the response answers a different query ID" } }
+    let flags: u64 = u16_at(msg, 2)?
+    if (flags & 0x8000) == 0 { fail BadMessage { reason: "the message is a query, not a response" } }
+    let truncated: bool = (flags & 0x0200) != 0
+    let rcode: u64 = flags & 0x000F
+    let qdcount: u64 = u16_at(msg, 4)?
+    let ancount: u64 = u16_at(msg, 6)?
+    let answer = Answer { records: [], nxdomain: rcode == 3, truncated, rcode }
+    if truncated { return answer }
+    let at: u64 = 12
+    for _ in 0..qdcount {
+        at = skip_name(msg, at)? + 4
+    }
+    for _ in 0..ancount {
+        at = skip_name(msg, at)?
+        let rtype: u64 = u16_at(msg, at)?
+        let class: u64 = u16_at(msg, at + 2)?
+        let rdlen: u64 = u16_at(msg, at + 8)?
+        let start: u64 = at + 10
+        let end: u64 = start + rdlen
+        if end > msg.len() { fail BadMessage { reason: "a record runs past the end of the response" } }
+        if rtype == TYPE_TXT && class == 1 {
+            answer.records.push(txt_text(msg, start, end)?)
+        }
+        at = end
+    }
+    answer
+}
+
+/// The text of one TXT RDATA in `msg[start..end]`: its character-strings joined with nothing
+/// between them (RFC 7208 §3.3). Bytes outside printable ASCII appear as `\DDD`, as `dig` shows.
+pub fn txt_text(msg: [u8], start: u64, end: u64) -> str fails { BadMessage } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = start
+    while at < end {
+        let n: u64 = msg[at].to_u64()
+        if at + 1 + n > end { fail BadMessage { reason: "a TXT string runs past its record" } }
+        for i in at + 1..at + 1 + n {
+            let b: u8 = msg[i]
+            if b >= 0x20u8 && b < 0x7fu8 && b != '\\' {
+                out.push_byte(b)
+            } else {
+                out.push_byte('\\')
+                if b < 100u8 { out.push_byte('0') }
+                if b < 10u8 { out.push_byte('0') }
+                out.push_u64(b.to_u64())
+            }
+        }
+        at = at + 1 + n
+    }
+    // Every byte pushed is printable ASCII, so this can't fail.
+    out.to_str() ?? ""
+}
+
+/// The offset just past the (possibly compressed) name that starts at `at`.
+pub fn skip_name(msg: [u8], at: u64) -> u64 fails { BadMessage } {
+    let pos: u64 = at
+    loop {
+        if pos >= msg.len() { fail BadMessage { reason: "a name runs past the end of the response" } }
+        let n: u64 = msg[pos].to_u64()
+        if n == 0 { return pos + 1 }
+        if (n & 0xC0) == 0xC0 {
+            if pos + 2 > msg.len() { fail BadMessage { reason: "a name pointer runs past the end of the response" } }
+            return pos + 2
+        }
+        if (n & 0xC0) != 0 { fail BadMessage { reason: "a name uses an unknown label type" } }
+        pos = pos + 1 + n
+    }
+}
+
+/// The big-endian 16-bit number at `msg[at..at + 2]`.
+pub fn u16_at(msg: [u8], at: u64) -> u64 fails { BadMessage } {
+    if at + 2 > msg.len() { fail BadMessage { reason: "the response ends in the middle of a field" } }
+    (msg[at].to_u64() << 8) | msg[at + 1].to_u64()
+}
