@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Keep in step with `toolchain` in package.blood.
+  BLOOD_VERSION: "0.0.24"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Clang (Blood needs Clang 16+)
+        run: clang --version
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain
+        run: |
+          blood --version
+          blood --version | grep -q "^blood ${BLOOD_VERSION} "
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Test
+        run: blood test
+
+      - name: Check and lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Build
+        run: blood build -o blood-email-auth
+
+      - name: Smoke test the binary (no internet needed)
+        run: |
+          ./blood-email-auth --help
+          # Nothing listens on 127.0.0.1:9, so every lookup fails and the exit status is 2.
+          set +e
+          ./blood-email-auth example.com --resolver 127.0.0.1:9 --timeout-ms 200 --json
+          status=$?
+          set -e
+          test "$status" -eq 2
