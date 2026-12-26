@@ -1,0 +1,98 @@
+/// `blood-email-auth DOMAIN [--selector NAME]... [--json]`: looks up a domain's SPF, DMARC and
+/// DKIM records and reports what is missing or wrong. It only reads DNS; it never sends email.
+namespace email_auth
+
+/// The command line.
+@derive(cli.Command)
+@cli.Command(name: "blood-email-auth", version: "0.1.0", about: "Check a domain's SPF, DMARC and DKIM DNS records", after_help: "Exit status: 0 no problems, 1 problems found, 2 a lookup failed or the command line is wrong.")
+pub struct Args {
+    @cli.Command(positional: true, value_name: "DOMAIN", help: "Domain to check, such as example.com")
+    domain: str,
+    @cli.Command(short: "s", value_name: "SELECTOR", help: "DKIM selector to check; repeat it or separate selectors with commas")
+    selector: Vec<str>,
+    @cli.Command(help: "Print the report as JSON")
+    json: bool,
+    @cli.Command(short: "r", last_wins: true, value_name: "IP[:PORT]", help: "DNS resolver to ask [default: the first nameserver in /etc/resolv.conf]")
+    resolver: Option<str>,
+    @cli.Command(last_wins: true, value_name: "MS", default: "2000", help: "How long to wait for each DNS answer, in milliseconds")
+    timeout_ms: u64,
+    @cli.Command(help: "Fail on warnings too")
+    strict: bool,
+}
+
+/// Parses the command line, runs the checks against the real resolver and prints the report.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let args: Args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
+    let plan: Plan = plan(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-email-auth: ${e.reason}")
+            return 2u8
+        },
+    }
+    let server: std.sys.SocketAddr = match args.resolver {
+        .Some(text) => parse_server(text) catch {
+            _ => {
+                std.sys.Stdio.eprintln("blood-email-auth: --resolver '$text' is not an IP address or IP:PORT")
+                return 2u8
+            },
+        },
+        .None => {
+            let conf: str = std.sys.Fs.read_text("/etc/resolv.conf") ?? ""
+            match first_nameserver(conf) {
+                .Some(a) => a,
+                .None => {
+                    std.sys.Stdio.eprintln("blood-email-auth: no nameserver in /etc/resolv.conf; pass --resolver IP")
+                    return 2u8
+                },
+            }
+        },
+    }
+    let report: Report = provide { Txt.Wire(server, args.timeout_ms) } {
+        check_domain(plan.domain, plan.selectors, args.strict)
+    }
+    report.resolver = std.text.show(server)
+    let text: str = if args.json { render_json(report) } else { render_text(report) }
+    std.sys.Stdio.write_out(text) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-email-auth: could not write the report: $e")
+            return 2u8
+        },
+    }
+    exit_code(report, args.strict)
+}
+
+/// The normalized domain and DKIM selectors to check.
+pub struct Plan {
+    pub domain: str,
+    pub selectors: Vec<str>,
+}
+
+/// The domain and selectors in `args`, normalized and validated. A domain given as an email
+/// address (`someone@example.com`) means its domain part.
+pub fn plan(args: Args) -> Plan fails { email_auth.dns.BadMessage } {
+    let raw: str = args.domain.trim()
+    if (try std.text.split_once(raw, "@")) is .Ok(pair) { raw = pair.after }
+    let domain: str = email_auth.dns.normalize_name(raw) catch {
+        e => fail email_auth.dns.BadMessage { reason: "'${args.domain}' is not a domain name: ${e.reason}" },
+    }
+    if !domain.contains(".") {
+        fail email_auth.dns.BadMessage { reason: "'${args.domain}' is not a domain name: it has no dot" }
+    }
+    let selectors: Vec<str> = []
+    for given in args.selector {
+        for part in given.split(",") {
+            if part.trim().is_empty() { continue }
+            let s: str = email_auth.dns.normalize_name(part) catch {
+                e => fail email_auth.dns.BadMessage { reason: "'$part' is not a DKIM selector: ${e.reason}" },
+            }
+            if !selectors.contains(s) { selectors.push(s) }
+        }
+    }
+    let name_len: u64 = domain.len() + 12
+    for s in selectors {
+        if s.len() + name_len > 253 {
+            fail email_auth.dns.BadMessage { reason: "selector '$s' makes the DKIM name longer than 253 bytes" }
+        }
+    }
+    Plan { domain, selectors }
+}

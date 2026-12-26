@@ -1,0 +1,55 @@
+/// Report output tests, over fixture zones.
+namespace email_auth
+
+fn sample_report() -> Report {
+    let zone = Zone.new()
+        .with("ex.com", "v=spf1 mx +all")
+        .with("_dmarc.ex.com", "v=DMARC1; p=none; rua=mailto:d@ex.com")
+    let r: Report = provide { Txt.Fixture(move zone) } { check_domain("ex.com", ["s1"], false) }
+    r.resolver = "127.0.0.1:53"
+    move r
+}
+
+test "the text report shows each record, each finding and the verdict" {
+    let text: str = render_text(sample_report())
+    assert text.starts_with("Email authentication for ex.com\nResolver: 127.0.0.1:53\n")
+    assert text.contains("\nSPF     ex.com\n  status   found\n  record   v=spf1 mx +all\n  PROBLEM  spf_pass_all: ")
+    assert text.contains("\nDMARC   _dmarc.ex.com\n  status   found, policy none\n")
+    assert text.contains("  PROBLEM  dmarc_policy_none: ")
+    assert text.contains("\nDKIM    s1._domainkey.ex.com (selector s1)\n  status   missing\n  PROBLEM  dkim_missing: ")
+    assert text.ends_with("\nResult: FAIL (3 problems, 0 warnings)\n")
+}
+
+test "a passing text report says so and explains how to check DKIM" {
+    let zone = Zone.new().with("ex.com", "v=spf1 -all").with("_dmarc.ex.com", "v=DMARC1; p=reject; rua=mailto:d@ex.com")
+    let r: Report = provide { Txt.Fixture(move zone) } { check_domain("ex.com", [], false) }
+    let text: str = render_text(r)
+    assert text.contains("  ok       no problems found\n")
+    assert text.contains("DKIM    not checked: pass --selector NAME")
+    assert text.ends_with("Result: PASS (0 problems, 0 warnings)\n")
+}
+
+test "a failed lookup makes the result incomplete" {
+    let zone = Zone.new().with("ex.com", "v=spf1 -all").with_failure("_dmarc.ex.com", "timed out")
+    let r: Report = provide { Txt.Fixture(move zone) } { check_domain("ex.com", [], false) }
+    let text: str = render_text(r)
+    assert text.contains("  status   lookup failed\n  ERROR    lookup_failed: Could not look up TXT records at _dmarc.ex.com: timed out.\n")
+    assert text.ends_with("Result: INCOMPLETE (0 problems, 0 warnings, 1 failed lookup)\n")
+}
+
+test "the JSON report has the documented shape" {
+    let json: str = render_json(sample_report())
+    assert json.ends_with("}\n")
+    let root = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    assert root.field("domain")?.as_str()? == "ex.com"
+    assert root.field("ok")?.as_bool()? == false
+    assert root.field("problems")?.as_u64()? == 3
+    assert root.field("errors")?.as_u64()? == 0
+    assert root.field("spf")?.field("status")?.as_str()? == "found"
+    assert root.field("spf")?.field("findings")?.index(0)?.field("code")?.as_str()? == "spf_pass_all"
+    assert root.field("dmarc")?.field("policy")?.as_str()? == "none"
+    assert root.field("dkim")?.index(0)?.field("selector")?.as_str()? == "s1"
+    assert root.field("dkim")?.index(0)?.field("status")?.as_str()? == "missing"
+    // Empty selector and policy fields are left out rather than printed as "".
+    assert !json.contains("\"selector\": \"\"") && !json.contains("\"policy\": \"\"")
+}

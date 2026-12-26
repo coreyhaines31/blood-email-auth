@@ -1,0 +1,56 @@
+/// Command-line tests: argument parsing, domain and selector cleanup, resolver addresses.
+namespace email_auth
+
+fn plan_of(argv: Vec<str>) -> Plan fails { cli.Usage, email_auth.dns.BadMessage } {
+    plan(cli.parse<Args>(argv)?)?
+}
+
+test "flags parse, with --selector repeatable and comma-separated" {
+    let a: Args = cli.parse<Args>(["Ex.com", "--selector", "s1", "-s", "S2,s3", "--json", "--resolver", "127.0.0.1:5353", "--timeout-ms", "500", "--strict"])?
+    assert a.domain == "Ex.com" && a.json && a.strict && a.timeout_ms == 500
+    assert a.resolver == .Some("127.0.0.1:5353")
+    let p: Plan = plan(a)?
+    assert p.domain == "ex.com"
+    assert p.selectors == ["s1", "s2", "s3"]
+}
+
+test "defaults: text output, a 2 second timeout, no selectors" {
+    let a: Args = cli.parse<Args>(["ex.com"])?
+    assert !a.json && !a.strict && a.timeout_ms == 2000 && a.resolver.is_none()
+    assert a.selector.is_empty()
+}
+
+test "an email address means its domain, and repeated selectors are checked once" {
+    let p: Plan = plan_of(["Someone@Mail.Ex.com.", "-s", "s1,,s1", "-s", "s1"])?
+    assert p.domain == "mail.ex.com" && p.selectors == ["s1"]
+}
+
+test "bad domains and selectors are refused before any lookup" {
+    let cases: Vec<Vec<str>> = [["localhost"], ["ex..com"], ["exa mple.com"], ["ex.com", "-s", "bad/selector"]]
+    for argv in cases {
+        let got: Option<Plan> = try plan_of(argv)
+        let refused: bool = got.is_none()
+        assert refused
+    }
+}
+
+test "a missing domain is a usage error with exit status 2" {
+    let code: u8 = try { let _ = cli.parse<Args>([])?; 0u8 } catch { u => u.code }
+    assert code == 2u8
+}
+
+test "--resolver takes an IP, IP:PORT or [IPv6]:PORT" {
+    assert std.text.show(parse_server("192.0.2.53")?) == "192.0.2.53:53"
+    assert std.text.show(parse_server("127.0.0.1:5353")?) == "127.0.0.1:5353"
+    assert parse_server("[::1]:5300")?.port() == 5300
+    assert parse_server("::1")?.port() == 53
+    let refused: bool = (try parse_server("dns.example")) is .Err(_)
+    assert refused
+}
+
+test "the first usable nameserver in resolv.conf is used" {
+    let conf: str = "# generated\nsearch ex.com\nnameserver not-an-ip\nnameserver   10.0.0.2\nnameserver 10.0.0.3\n"
+    assert first_nameserver(conf).map { move a => std.text.show(a) } == .Some("10.0.0.2:53")
+    assert first_nameserver("nameserver fe80::1%eth0\n").is_some()
+    assert first_nameserver("search ex.com\n").is_none()
+}
