@@ -1,0 +1,334 @@
+/// The SPF, DMARC and DKIM checks. Each one looks up TXT records through [[email_auth.Txt]],
+/// keeps the records that belong to it, and lists what is wrong with them as [[Finding]]s.
+namespace email_auth
+
+/// Severity of a finding that fails the check (the program exits 1).
+pub const PROBLEM: str = "problem"
+/// Severity of a finding worth fixing that does not fail the check unless `--strict` is set.
+pub const WARNING: str = "warning"
+/// Severity of a note that explains the result.
+pub const INFO: str = "info"
+/// Severity of a lookup that could not be answered (the program exits 2).
+pub const ERROR: str = "error"
+
+/// One thing the checker noticed about a record.
+@derive(std.Json, Show)
+pub struct Finding {
+    /// [[PROBLEM]], [[WARNING]], [[INFO]] or [[ERROR]].
+    pub severity: str,
+    /// A stable identifier, such as `spf_missing`, for scripts to match on.
+    pub code: str,
+    pub message: str,
+}
+
+/// The result for one record kind at one DNS name.
+@derive(std.Json, Show)
+pub struct Check {
+    /// The DNS name that holds (or should hold) the record.
+    pub name: str,
+    /// The DKIM selector; empty for SPF and DMARC.
+    @std.Json(omit_empty: true)
+    pub selector: str,
+    /// `found`, `missing` or `error`.
+    pub status: str,
+    /// The matching records, as published.
+    pub records: Vec<str>,
+    /// For DMARC, the policy that applies to the domain: `none`, `quarantine` or `reject`.
+    @std.Json(omit_empty: true)
+    pub policy: str,
+    pub findings: Vec<Finding>,
+}
+
+/// Everything the checker found for one domain.
+@derive(std.Json, Show)
+pub struct Report {
+    pub domain: str,
+    /// The resolver that answered, or `fixture` in tests.
+    pub resolver: str,
+    /// No problems and no lookup errors (and, with `--strict`, no warnings).
+    pub ok: bool,
+    pub problems: u64,
+    pub warnings: u64,
+    pub errors: u64,
+    pub spf: Check,
+    pub dmarc: Check,
+    /// One entry per `--selector`, in the order given.
+    pub dkim: Vec<Check>,
+}
+
+/// The exit status for `r`: 2 when a lookup failed (the result is incomplete), 1 when a problem
+/// was found (or, with `strict`, a warning), else 0.
+pub fn exit_code(r: Report, strict: bool) -> u8 {
+    if r.errors > 0 { return 2u8 }
+    if r.problems > 0 || (strict && r.warnings > 0) { return 1u8 }
+    0u8
+}
+
+/// Checks `domain` (already normalized) and each DKIM selector in `selectors`.
+pub fn check_domain(domain: str, selectors: Vec<str>, strict: bool) -> Report needs { email_auth.Txt } {
+    let spf: Check = check_spf(domain)
+    let dmarc: Check = check_dmarc(domain)
+    let dkim: Vec<Check> = []
+    for s in selectors { dkim.push(check_dkim(domain, s)) }
+    let r = Report { domain: domain.clone(), resolver: "", ok: true, problems: 0, warnings: 0, errors: 0, spf, dmarc, dkim }
+    count(mut r, r.spf.findings.clone())
+    count(mut r, r.dmarc.findings.clone())
+    for c in r.dkim.clone() { count(mut r, c.findings) }
+    r.ok = exit_code(r, strict) == 0u8
+    move r
+}
+
+priv fn count(mut r: Report, findings: Vec<Finding>) {
+    for f in findings {
+        if f.severity == PROBLEM { r.problems += 1 }
+        if f.severity == WARNING { r.warnings += 1 }
+        if f.severity == ERROR { r.errors += 1 }
+    }
+}
+
+priv fn finding(severity: str, code: str, message: str) -> Finding {
+    Finding { severity: severity.clone(), code: code.clone(), message: message.clone() }
+}
+
+priv fn empty_check(name: str) -> Check {
+    Check { name: name.clone(), selector: "", status: "missing", records: [], policy: "", findings: [] }
+}
+
+/// A check for a lookup that failed.
+priv fn failed_check(name: str, e: LookupError) -> Check {
+    let c = empty_check(name)
+    c.status = "error"
+    c.findings.push(finding(ERROR, "lookup_failed", "Could not look up TXT records at ${e.name}: ${e.reason}."))
+    move c
+}
+
+/// Whether `record` starts with `prefix` followed by a space or nothing, ignoring ASCII case.
+priv fn starts_with_tag(record: str, prefix: str) -> bool {
+    let t: str = std.text.ascii_lower_str(record.trim())
+    let p: str = std.text.ascii_lower_str(prefix)
+    t == p || t.starts_with("$p ")
+}
+
+// ---------------------------------------------------------------------------------------------
+// SPF (RFC 7208)
+
+/// Mechanisms and modifiers that cost a DNS lookup toward SPF's limit of 10.
+priv fn is_lookup_term(name: str) -> bool {
+    name == "include" || name == "a" || name == "mx" || name == "ptr" || name == "exists" || name == "redirect"
+}
+
+/// Checks the SPF record published at `domain`.
+pub fn check_spf(domain: str) -> Check needs { email_auth.Txt } {
+    let answer: TxtAnswer = email_auth.Txt.lookup(domain) catch {
+        e => return failed_check(domain, e),
+    }
+    let c = empty_check(domain)
+    for r in answer.records {
+        if starts_with_tag(r, "v=spf1") { c.records.push(r.clone()) }
+    }
+    if c.records.is_empty() {
+        let why: str = if answer.nxdomain { " The domain does not exist in DNS." } else { "" }
+        c.findings.push(finding(PROBLEM, "spf_missing", "No SPF record (a TXT record starting with v=spf1) at ${domain}.${why} Receivers can't tell which servers may send mail for it."))
+        return c
+    }
+    c.status = "found"
+    if c.records.len() > 1 {
+        c.findings.push(finding(PROBLEM, "spf_multiple", "${c.records.len()} SPF records at ${domain}. SPF allows one, so receivers return a permanent error (RFC 7208 §4.5). Merge them into one record."))
+        return c
+    }
+    spf_terms(mut c, c.records[0].clone())
+    c
+}
+
+/// Adds the findings for the terms of the single SPF `record` to `c`.
+priv fn spf_terms(mut c: Check, record: str) {
+    let all: str = ""
+    let redirect: bool = false
+    let lookups: u64 = 0
+    let terms: Vec<str> = std.text.split_whitespace(record)
+    for i in 1..terms.len() {
+        let term: str = std.text.ascii_lower_str(terms[i])
+        let q: str = "+"
+        let body: str = term.clone()
+        if term.starts_with("+") || term.starts_with("-") || term.starts_with("~") || term.starts_with("?") {
+            q = term[0..1].clone()
+            body = term[1..term.len()].clone()
+        }
+        // The term's name ends at the first ':', '/' or '='.
+        let name: str = body.clone()
+        for sep in [":", "/", "="] {
+            if (try name.find(sep)) is .Ok(at) { name = name[0..at].clone() }
+        }
+        if name == "all" && all.is_empty() { all = q.clone() }
+        if name == "redirect" && body.contains("=") { redirect = true }
+        if is_lookup_term(name) { lookups += 1 }
+        if name == "ptr" {
+            c.findings.push(finding(WARNING, "spf_ptr", "The SPF record uses the ptr mechanism, which RFC 7208 §5.5 says not to use: it is slow and many receivers skip it."))
+        }
+    }
+    if all == "+" {
+        c.findings.push(finding(PROBLEM, "spf_pass_all", "The SPF record ends in +all, which lets any server on the internet send mail as this domain. Use ~all or -all."))
+    } else if all == "?" {
+        c.findings.push(finding(WARNING, "spf_neutral_all", "The SPF record ends in ?all, which says nothing about servers it doesn't list. Use ~all or -all."))
+    } else if all.is_empty() && !redirect {
+        c.findings.push(finding(WARNING, "spf_no_all", "The SPF record has no all mechanism or redirect, so servers it doesn't list get a neutral result. End it with ~all or -all."))
+    }
+    if lookups > 10 {
+        c.findings.push(finding(WARNING, "spf_too_many_lookups", "The SPF record has ${lookups} terms that need a DNS lookup, more than SPF's limit of 10 (RFC 7208 §4.6.4), before counting nested includes. Receivers return a permanent error."))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DMARC (RFC 7489)
+
+/// The most parent domains the DMARC check climbs when the domain itself has no record.
+const DMARC_MAX_CLIMB: u64 = 4
+
+/// Checks the DMARC record for `domain`. When `_dmarc.<domain>` has none, it tries each parent
+/// domain in turn (stopping above the top-level domain), since a subdomain inherits the policy of
+/// the organizational domain, and reports the policy that applies to `domain`.
+pub fn check_dmarc(domain: str) -> Check needs { email_auth.Txt } {
+    let labels: Vec<str> = domain.split(".")
+    let climb: u64 = 0
+    loop {
+        let base: str = std.text.join(labels[climb..labels.len()].to_vec(), ".")
+        let name: str = "_dmarc.$base"
+        let answer: TxtAnswer = email_auth.Txt.lookup(name) catch {
+            e => return failed_check(name, e),
+        }
+        let records: Vec<str> = []
+        for r in answer.records {
+            if starts_with_tag_semicolon(r, "v=dmarc1") { records.push(r.clone()) }
+        }
+        if !records.is_empty() { return dmarc_records(domain, name, records, climb > 0) }
+        if climb + 2 >= labels.len() || climb >= DMARC_MAX_CLIMB {
+            let c = empty_check("_dmarc.$domain")
+            c.findings.push(finding(PROBLEM, "dmarc_missing", "No DMARC record (a TXT record starting with v=DMARC1) at _dmarc.${domain}${parents_note(climb)}. Receivers apply no policy to mail that fails SPF and DKIM, and you get no reports."))
+            return c
+        }
+        climb += 1
+    }
+}
+
+priv fn parents_note(climb: u64) -> str {
+    if climb == 0 { "" } else if climb == 1 { " or its parent domain" } else { " or its ${climb} parent domains" }
+}
+
+/// Whether `record` starts with `prefix` followed by `;`, a space or nothing, ignoring ASCII case.
+priv fn starts_with_tag_semicolon(record: str, prefix: str) -> bool {
+    let t: str = std.text.ascii_lower_str(record.trim())
+    t == prefix || t.starts_with("$prefix;") || t.starts_with("$prefix ")
+}
+
+/// The tags of a `tag=value; tag=value` record (DMARC and DKIM), names lowercased, values trimmed.
+pub fn parse_tags(record: str) -> Map<str, str> {
+    let tags: Map<str, str> = Map.new()
+    for part in record.split(";") {
+        let p: str = part.trim()
+        if (try std.text.split_once(p, "=")) is .Ok(kv) {
+            let key: str = std.text.ascii_lower_str(kv.before.trim())
+            if !tags.contains(key) { tags.insert(key, kv.after.trim()) }
+        }
+    }
+    tags
+}
+
+priv fn dmarc_records(domain: str, name: str, records: Vec<str>, inherited: bool) -> Check {
+    let c = empty_check(name)
+    c.status = "found"
+    c.records = records.clone()
+    if records.len() > 1 {
+        c.findings.push(finding(PROBLEM, "dmarc_multiple", "${records.len()} DMARC records at ${name}. Receivers ignore DMARC when there is more than one (RFC 7489 §6.6.3). Keep one."))
+        return c
+    }
+    let tags: Map<str, str> = parse_tags(records[0])
+    let p: str = std.text.ascii_lower_str(tags.lookup("p") ?? "")
+    if !(p == "none" || p == "quarantine" || p == "reject") {
+        let got: str = if p.is_empty() { "no p= tag" } else { "p=$p" }
+        c.findings.push(finding(PROBLEM, "dmarc_invalid", "The DMARC record at ${name} has ${got}; it needs p=none, p=quarantine or p=reject."))
+        return c
+    }
+    let sp: str = std.text.ascii_lower_str(tags.lookup("sp") ?? "")
+    let applied: str = if inherited && !sp.is_empty() { sp.clone() } else { p.clone() }
+    c.policy = applied.clone()
+    if inherited {
+        let which: str = if sp.is_empty() { "p=$p" } else { "sp=$sp" }
+        c.findings.push(finding(INFO, "dmarc_inherited", "${domain} has no DMARC record of its own, so the record at ${name} applies, with ${which}."))
+    }
+    if applied == "none" {
+        c.findings.push(finding(PROBLEM, "dmarc_policy_none", "The DMARC policy for ${domain} is none, so receivers deliver mail that fails authentication as usual. Move to p=quarantine, then p=reject, once reports show your mail passes."))
+    } else if !inherited && sp == "none" {
+        c.findings.push(finding(WARNING, "dmarc_subdomain_none", "The DMARC record sets sp=none, so mail from subdomains of ${domain} that fails authentication is delivered as usual."))
+    }
+    if tags.lookup("pct") is .Some(pct) {
+        let n: u64 = std.num.parse_u64(pct) ?? 100
+        if n < 100 {
+            c.findings.push(finding(WARNING, "dmarc_partial_pct", "The DMARC record sets pct=${pct}, so the policy applies to only part of the mail that fails."))
+        }
+    }
+    if !tags.contains("rua") {
+        c.findings.push(finding(WARNING, "dmarc_no_rua", "The DMARC record has no rua= address, so no one receives aggregate reports about mail sent as this domain."))
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------------------------
+// DKIM (RFC 6376)
+
+/// Base64 characters below which an RSA public key is about 1024 bits or smaller: a 1024-bit key
+/// is 216 characters and a 2048-bit key 392.
+const DKIM_WEAK_RSA_CHARS: u64 = 300
+
+/// Checks the DKIM key published for `selector` at `<selector>._domainkey.<domain>`.
+pub fn check_dkim(domain: str, selector: str) -> Check needs { email_auth.Txt } {
+    let name: str = "${selector}._domainkey.${domain}"
+    let answer: TxtAnswer = email_auth.Txt.lookup(name) catch {
+        e => {
+            let c = failed_check(name, e)
+            c.selector = selector.clone()
+            return c
+        },
+    }
+    let c = empty_check(name)
+    c.selector = selector.clone()
+    for r in answer.records {
+        let tags: Map<str, str> = parse_tags(r)
+        if tags.contains("p") || starts_with_tag_semicolon(r, "v=dkim1") { c.records.push(r.clone()) }
+    }
+    if c.records.is_empty() {
+        let other: str = if answer.records.is_empty() { "" } else { " (it has ${answer.records.len()} TXT record(s), none of them a DKIM key)" }
+        c.findings.push(finding(PROBLEM, "dkim_missing", "No DKIM key for selector '${selector}' at ${name}${other}. Mail signed with this selector fails DKIM."))
+        return c
+    }
+    c.status = "found"
+    if c.records.len() > 1 {
+        c.findings.push(finding(PROBLEM, "dkim_multiple", "${c.records.len()} DKIM records at ${name}. Receivers may use either one, so signatures can fail at random. Keep one."))
+        return c
+    }
+    let tags: Map<str, str> = parse_tags(c.records[0])
+    if tags.lookup("v") is .Some(v) {
+        if v != "DKIM1" {
+            c.findings.push(finding(PROBLEM, "dkim_invalid", "The DKIM record at ${name} has v=${v}; it must be v=DKIM1 or leave v= out."))
+            return c
+        }
+    }
+    let key: str = std.text.replace(tags.lookup("p") ?? "", " ", "")
+    if !tags.contains("p") {
+        c.findings.push(finding(PROBLEM, "dkim_invalid", "The DKIM record at ${name} has no p= tag, so it holds no public key."))
+        return c
+    }
+    if key.is_empty() {
+        c.findings.push(finding(PROBLEM, "dkim_revoked", "The DKIM key for selector '${selector}' is revoked (p= is empty). Mail signed with it fails DKIM."))
+        return c
+    }
+    let k: str = std.text.ascii_lower_str(tags.lookup("k") ?? "rsa")
+    if k == "rsa" && key.len() < DKIM_WEAK_RSA_CHARS {
+        c.findings.push(finding(WARNING, "dkim_weak_key", "The RSA key for selector '${selector}' looks 1024 bits or smaller. Use a 2048-bit key."))
+    }
+    if tags.lookup("t") is .Some(t) {
+        if std.text.split(std.text.ascii_lower_str(t), ":").contains("y") {
+            c.findings.push(finding(WARNING, "dkim_testing", "The DKIM record for selector '${selector}' sets t=y (testing), so receivers may treat failures as if the mail were unsigned."))
+        }
+    }
+    c
+}
